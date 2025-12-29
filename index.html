@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Remote Screen Control</title>
+    <style>
+        * { margin:0; padding:0; box-sizing:border-box; }
+        body { font-family:Arial, sans-serif; background:#0f0f0f; color:#fff; }
+        
+        .container {
+            display: grid;
+            grid-template-rows: auto 1fr;
+            height: 100vh;
+        }
+        
+        .header {
+            background: #1a1a1a;
+            padding: 15px;
+            border-bottom: 1px solid #333;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .device-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+            gap: 15px;
+            padding: 15px;
+            overflow-y: auto;
+        }
+        
+        .device {
+            background: #1a1a1a;
+            border-radius: 8px;
+            overflow: hidden;
+            border: 1px solid #333;
+        }
+        
+        .device-header {
+            padding: 12px;
+            background: #222;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .device-video {
+            width: 100%;
+            height: 250px;
+            background: #000;
+            object-fit: contain;
+        }
+        
+        .controls {
+            padding: 10px;
+            background: #222;
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        
+        button {
+            padding: 8px 16px;
+            background: #4a4a4a;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        
+        button:hover { background: #5a5a5a; }
+        button.primary { background: #007acc; }
+        button.danger { background: #c41e3a; }
+        
+        .input-group {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+        }
+        
+        input {
+            padding: 8px;
+            background: #2a2a2a;
+            border: 1px solid #444;
+            color: white;
+            border-radius: 4px;
+        }
+        
+        .keyboard {
+            position: fixed;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: #1a1a1a;
+            padding: 15px;
+            border-radius: 8px;
+            border: 1px solid #333;
+            display: none;
+        }
+        
+        .keyboard.active { display: block; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h2>Remote Screen Control Panel</h2>
+            <div class="input-group">
+                <input type="text" id="deviceIp" placeholder="IP адрес устройства" value="192.168.1.">
+                <button onclick="connectToDevice()" class="primary">Подключиться</button>
+                <button onclick="scanNetwork()">Сканировать сеть</button>
+            </div>
+        </div>
+        
+        <div class="device-grid" id="deviceGrid">
+            <!-- Устройства будут добавляться здесь -->
+        </div>
+    </div>
+    
+    <div class="keyboard" id="keyboard">
+        <div style="display: flex; gap: 5px; margin-bottom: 10px;">
+            <input type="text" id="keyboardInput" placeholder="Введите текст...">
+            <button onclick="sendText()">Отправить</button>
+            <button onclick="hideKeyboard()">×</button>
+        </div>
+    </div>
+    
+    <script>
+        const devices = new Map();
+        
+        class DeviceConnection {
+            constructor(ip) {
+                this.ip = ip;
+                this.videoElement = null;
+                this.ws = null;
+                this.connect();
+            }
+            
+            connect() {
+                // Создаем элемент для устройства
+                const deviceDiv = document.createElement('div');
+                deviceDiv.className = 'device';
+                deviceDiv.id = `device-${this.ip}`;
+                
+                deviceDiv.innerHTML = `
+                    <div class="device-header">
+                        <span>${this.ip}</span>
+                        <button onclick="disconnectDevice('${this.ip}')">×</button>
+                    </div>
+                    <video class="device-video" id="video-${this.ip}" autoplay playsinline></video>
+                    <div class="controls">
+                        <button onclick="controlMouse('${this.ip}')">Мышь</button>
+                        <button onclick="controlKeyboard('${this.ip}')">Клавиатура</button>
+                        <button onclick="takeScreenshot('${this.ip}')">Снимок</button>
+                        <button class="danger" onclick="lockDevice('${this.ip}')">Заблокировать</button>
+                    </div>
+                `;
+                
+                document.getElementById('deviceGrid').appendChild(deviceDiv);
+                this.videoElement = document.getElementById(`video-${this.ip}`);
+                
+                // Подключаем видео поток
+                this.setupVideoStream();
+                
+                // Подключаем WebSocket для управления
+                this.setupWebSocket();
+            }
+            
+            setupVideoStream() {
+                // Используем HTTP поток
+                const videoUrl = `http://${this.ip}:3000/stream`;
+                this.videoElement.src = videoUrl;
+                
+                // Если не работает, пробуем через MSE
+                if (this.videoElement.error) {
+                    this.setupMSEStream();
+                }
+            }
+            
+            setupMSEStream() {
+                // Media Source Extensions для лучшей совместимости
+                if ('MediaSource' in window) {
+                    const mediaSource = new MediaSource();
+                    this.videoElement.src = URL.createObjectURL(mediaSource);
+                    
+                    mediaSource.addEventListener('sourceopen', () => {
+                        const sourceBuffer = mediaSource.addSourceBuffer('video/webm; codecs="vp8"');
+                        
+                        // Запрос на поток
+                        fetch(`http://${this.ip}:3000/stream`)
+                            .then(response => {
+                                const reader = response.body.getReader();
+                                
+                                function push() {
+                                    reader.read().then(({ done, value }) => {
+                                        if (done) return;
+                                        if (sourceBuffer.updating) {
+                                            // Ждем
+                                            setTimeout(push, 10);
+                                        } else {
+                                            sourceBuffer.appendBuffer(value);
+                                            push();
+                                        }
+                                    });
+                                }
+                                
+                                push();
+                            });
+                    });
+                }
+            }
+            
+            setupWebSocket() {
+                this.ws = new WebSocket(`ws://${this.ip}:3001`);
+                
+                this.ws.onopen = () => {
+                    console.log(`WebSocket connected to ${this.ip}`);
+                };
+                
+                this.ws.onerror = (error) => {
+                    console.error(`WebSocket error for ${this.ip}:`, error);
+                };
+            }
+            
+            sendMouseEvent(x, y, action) {
+                if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                    const rect = this.videoElement.getBoundingClientRect();
+                    const relX = (x / rect.width);
+                    const relY = (y / rect.height);
+                    
+                    this.ws.send(JSON.stringify({
+                        type: 'mouse',
+                        x: relX,
+                        y: relY,
+                        action: action
+                    }));
+                }
+            }
+            
+            sendKeyEvent(text) {
+                if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                    this.ws.send(JSON.stringify({
+                        type: 'keyboard',
+                        text: text
+                    }));
+                }
+            }
+        }
+        
+        function connectToDevice() {
+            const ip = document.getElementById('deviceIp').value.trim();
+            if (!ip) return;
+            
+            if (!devices.has(ip)) {
+                const device = new DeviceConnection(ip);
+                devices.set(ip, device);
+            }
+        }
+        
+        function scanNetwork() {
+            // Сканирование локальной сети на наличие устройств
+            for (let i = 1; i <= 255; i++) {
+                const ip = `192.168.1.${i}`;
+                if (!devices.has(ip)) {
+                    checkDevice(ip);
+                }
+            }
+        }
+        
+        async function checkDevice(ip) {
+            try {
+                const controller = new AbortController();
+                setTimeout(() => controller.abort(), 1000);
+                
+                const response = await fetch(`http://${ip}:3000/stream`, {
+                    method: 'HEAD',
+                    signal: controller.signal,
+                    mode: 'no-cors'
+                });
+                
+                // Если достигли, значит сервер работает
+                if (!devices.has(ip)) {
+                    const device = new DeviceConnection(ip);
+                    devices.set(ip, device);
+                }
+            } catch (e) {
+                // Устройство не отвечает
+            }
+        }
+        
+        function disconnectDevice(ip) {
+            const device = devices.get(ip);
+            if (device) {
+                if (device.ws) device.ws.close();
+                const element = document.getElementById(`device-${ip}`);
+                if (element) element.remove();
+                devices.delete(ip);
+            }
+        }
+        
+        // Обработчики событий для управления
+        document.addEventListener('DOMContentLoaded', () => {
+            const deviceGrid = document.getElementById('deviceGrid');
+            
+            deviceGrid.addEventListener('click', (e) => {
+                const video = e.target.closest('.device-video');
+                if (video) {
+                    const ip = video.id.replace('video-', '');
+                    const device = devices.get(ip);
+                    if (device) {
+                        const rect = video.getBoundingClientRect();
+                        const x = e.clientX - rect.left;
+                        const y = e.clientY - rect.top;
+                        device.sendMouseEvent(x, y, 'click');
+                    }
+                }
+            });
+            
+            deviceGrid.addEventListener('contextmenu', (e) => {
+                e.preventDefault();
+                const video = e.target.closest('.device-video');
+                if (video) {
+                    const ip = video.id.replace('video-', '');
+                    const device = devices.get(ip);
+                    if (device) {
+                        const rect = video.getBoundingClientRect();
+                        const x = e.clientX - rect.left;
+                        const y = e.clientY - rect.top;
+                        device.sendMouseEvent(x, y, 'right');
+                    }
+                }
+            });
+            
+            deviceGrid.addEventListener('dblclick', (e) => {
+                const video = e.target.closest('.device-video');
+                if (video) {
+                    const ip = video.id.replace('video-', '');
+                    const device = devices.get(ip);
+                    if (device) {
+                        const rect = video.getBoundingClientRect();
+                        const x = e.clientX - rect.left;
+                        const y = e.clientY - rect.top;
+                        device.sendMouseEvent(x, y, 'double');
+                    }
+                }
+            });
+        });
+        
+        function controlMouse(ip) {
+            const device = devices.get(ip);
+            if (!device) return;
+            
+            const video = document.getElementById(`video-${ip}`);
+            video.style.cursor = 'crosshair';
+            
+            // Включаем режим управления мышью
+            const mouseHandler = (e) => {
+                const rect = video.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+                device.sendMouseEvent(x, y, 'move');
+            };
+            
+            video.addEventListener('mousemove', mouseHandler);
+            
+            setTimeout(() => {
+                video.removeEventListener('mousemove', mouseHandler);
+                video.style.cursor = 'default';
+            }, 30000); // 30 секунд управления
+        }
+        
+        function controlKeyboard(ip) {
+            document.getElementById('keyboard').classList.add('active');
+            window.currentDevice = ip;
+        }
+        
+        function sendText() {
+            const text = document.getElementById('keyboardInput').value;
+            const device = devices.get(window.currentDevice);
+            if (device && text) {
+                device.sendKeyEvent(text);
+                document.getElementById('keyboardInput').value = '';
+            }
+        }
+        
+        function hideKeyboard() {
+            document.getElementById('keyboard').classList.remove('active');
+        }
+        
+        function takeScreenshot(ip) {
+            const device = devices.get(ip);
+            if (device && device.videoElement) {
+                const canvas = document.createElement('canvas');
+                canvas.width = device.videoElement.videoWidth;
+                canvas.height = device.videoElement.videoHeight;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(device.videoElement, 0, 0);
+                
+                const link = document.createElement('a');
+                link.download = `screenshot-${ip}-${Date.now()}.png`;
+                link.href = canvas.toDataURL('image/png');
+                link.click();
+            }
+        }
+        
+        function lockDevice(ip) {
+            const device = devices.get(ip);
+            if (device && device.ws && device.ws.readyState === WebSocket.OPEN) {
+                device.ws.send(JSON.stringify({
+                    type: 'command',
+                    command: 'lock'
+                }));
+            }
+        }
+        
+        // Автосканирование при загрузке
+        setTimeout(scanNetwork, 2000);
+    </script>
+</body>
+</html>
